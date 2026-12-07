@@ -3,6 +3,7 @@ constant bool FC_flash_attn_ext_has_sinks [[function_constant(FC_FLASH_ATTN_EXT 
 constant bool FC_flash_attn_ext_has_bias  [[function_constant(FC_FLASH_ATTN_EXT + 2)]];
 constant bool FC_flash_attn_ext_has_scap  [[function_constant(FC_FLASH_ATTN_EXT + 3)]];
 constant bool FC_flash_attn_ext_has_kvpad [[function_constant(FC_FLASH_ATTN_EXT + 4)]];
+constant bool FC_flash_attn_ext_has_rel   [[function_constant(FC_FLASH_ATTN_EXT + 5)]];
 
 constant bool FC_flash_attn_ext_bc_mask [[function_constant(FC_FLASH_ATTN_EXT + 10)]];
 
@@ -14,31 +15,33 @@ constant int32_t FC_flash_attn_ext_ns10 [[function_constant(FC_FLASH_ATTN_EXT + 
 constant int32_t FC_flash_attn_ext_ns20 [[function_constant(FC_FLASH_ATTN_EXT + 21)]];
 constant int32_t FC_flash_attn_ext_nsg  [[function_constant(FC_FLASH_ATTN_EXT + 22)]];
 
+constant int32_t FC_flash_attn_ext_rel_type [[function_constant(FC_FLASH_ATTN_EXT + 23)]];
+
+static inline float flash_attn_ext_rel_load(device const char * rel, int32_t i) {
+    if (FC_flash_attn_ext_rel_type == 2) {
+        // BF16 by bit shift: exact, and independent of GGML_METAL_HAS_BF16, which a precompiled library or Metal < 3.1 lacks
+        return as_type<float>(((uint) ((device const ushort *) rel)[i]) << 16);
+    }
+    if (FC_flash_attn_ext_rel_type == 1) {
+        return ((device const half *) rel)[i];
+    }
+    return ((device const float *) rel)[i];
+}
+
 // ref: https://arxiv.org/pdf/2307.08691.pdf
 template<
     typename q_t,     // query types in shared memory
-    typename q4_t,
-    typename q8x8_t,
     typename k_t,     // key types in shared memory
-    typename k4x4_t,
-    typename k8x8_t,
     typename v_t,     // value types in shared memory
-    typename v4x4_t,
-    typename v8x8_t,
     typename qk_t,    // Q*K types
-    typename qk8x8_t,
     typename s_t,     // soft-max types
-    typename s2_t,
-    typename s8x8_t,
     typename o_t,     // attention accumulation types
-    typename o4_t,
-    typename o8x8_t,
     typename kd4x4_t, // key type in device memory
     short nl_k,
-    void (*deq_k)(device const kd4x4_t *, short, thread k4x4_t &),
+    void (*deq_k)(device const kd4x4_t *, short, thread typename value_type_4x4<k_t>::type &),
     typename vd4x4_t, // value type in device memory
     short nl_v,
-    void (*deq_v)(device const vd4x4_t *, short, thread v4x4_t &),
+    void (*deq_v)(device const vd4x4_t *, short, thread typename value_type_4x4<v_t>::type &),
     short DK,         // K head size
     short DV,         // V head size
     short Q,          // queries per threadgroup
@@ -54,10 +57,27 @@ void kernel_flash_attn_ext_impl(
         device const char * pad,
         device const char * blk,
         device       char * dst,
+        device const char * rel,
         threadgroup  half * shmem_f16,
         uint3   tgpig,
         ushort  tiisg,
         ushort  sgitg) {
+    using q4_t    = typename value_type_4   <q_t>::type;
+    using q8x8_t  = typename value_type_8x8 <q_t>::type;
+    using k4x4_t  = typename value_type_4x4 <k_t>::type;
+    using k8x8_t  = typename value_type_8x8 <k_t>::type;
+    using v4x4_t  = typename value_type_4x4 <v_t>::type;
+    using v8x8_t  = typename value_type_8x8 <v_t>::type;
+    using qk8x8_t = typename value_type_8x8<qk_t>::type;
+    using s2_t    = typename value_type_2   <s_t>::type;
+    using s8x8_t  = typename value_type_8x8 <s_t>::type;
+    using o4_t    = typename value_type_4   <o_t>::type;
+    using o8x8_t  = typename value_type_8x8 <o_t>::type;
+
+    // the quantized branches index the cache in whole blocks relative to the start of the head
+    static_assert(is_same<kd4x4_t, k4x4_t>::value || DK % 32 == 0, "quantized K cache requires DK divisible by 32");
+    static_assert(is_same<vd4x4_t, v4x4_t>::value || DV % 32 == 0, "quantized V cache requires DV divisible by 32");
+
     const ushort iq3 = tgpig[2];
     const ushort iq2 = tgpig[1];
     const ushort iq1 = tgpig[0]*Q;
@@ -421,12 +441,41 @@ void kernel_flash_attn_ext_impl(
                     s2 = args.logit_softcap*precise::tanh(s2);
                 }
 
+                // banded: the distance of column ic0*C + 2*tiisg is d0, of the next column d0 - 1
+                if (FC_flash_attn_ext_has_rel) {
+                    const int32_t dmax = iq1 + j + args.q_off - ic0*C;
+
+                    if (iq1 + j < args.ne01 && dmax >= 0 && dmax - (C - 1) < args.ne_r0) {
+                        device const char * pr = rel + iq2*args.nb_r1 + (iq1 + j)*args.nb_r2 + iq3*args.nb_r3;
+
+                        const int32_t d0 = dmax - 2*tiisg;
+
+                        if (d0 >= 0 && d0 < args.ne_r0) {
+                            s2[0] += flash_attn_ext_rel_load(pr, d0);
+                        }
+                        if (d0 >= 1 && d0 - 1 < args.ne_r0) {
+                            s2[1] += flash_attn_ext_rel_load(pr, d0 - 1);
+                        }
+                    }
+                }
+
                 // mqk = mqk + slope*mask
                 if (blk_cur != 2) {
                     if (FC_flash_attn_ext_has_bias) {
                         s2 += s2_t(sm2[j*SH + tiisg])*slope;
                     } else {
                         s2 += s2_t(sm2[j*SH + tiisg]);
+                    }
+                }
+
+                // banded: the padded keys past ne11 are out of the softmax whatever the band adds (the pad mask is finite)
+                if (FC_flash_attn_ext_has_rel && FC_flash_attn_ext_has_kvpad) {
+                    const int32_t ik = ic0*C + 2*tiisg;
+                    if (ik >= args.ne11) {
+                        s2[0] = -FLT_MAX/2;
+                    }
+                    if (ik + 1 >= args.ne11) {
+                        s2[1] = -FLT_MAX/2;
                     }
                 }
 
@@ -444,11 +493,11 @@ void kernel_flash_attn_ext_impl(
                     FOR_UNROLL (short ii = 0; ii < DV4/NW; ++ii) {
                         const short i = ii*NW + tiisg;
 
-                        so4[j*PV4 + i] *= ms;
+                        so4[j*PV4 + i] = (o4_t) ((float4) so4[j*PV4 + i]*ms);
                     }
                 } else {
                     for (short i = tiisg; i < DV4; i += NW) {
-                        so4[j*PV4 + i] *= ms;
+                        so4[j*PV4 + i] = (o4_t) ((float4) so4[j*PV4 + i]*ms);
                     }
                 }
             }
@@ -610,7 +659,12 @@ void kernel_flash_attn_ext_impl(
                 const short j = jj*NSG + sgitg;
 
                 const float m = M[jj];
-                const float s = tiisg == 0 ? ((device const float *) sinks)[iq2] : -FLT_MAX/2;
+
+                // per-query sinks (banded only); plain FA keeps the per-head load
+                const int32_t jq = min(iq1 + j, args.ne01 - 1);
+                const float s = tiisg != 0 ? -FLT_MAX/2 : FC_flash_attn_ext_has_rel
+                    ? *((device const float *) (sinks + iq2*sizeof(float) + jq*args.nb_s1 + iq3*args.nb_s2))
+                    : ((device const float *) sinks)[iq2];
 
                 M[jj] = simd_max(max(M[jj], s));
 
@@ -620,7 +674,7 @@ void kernel_flash_attn_ext_impl(
                 S[jj] = S[jj]*ms + simd_sum(vs);
 
                 for (short i = tiisg; i < DV4; i += NW) {
-                    so4[j*PV4 + i] *= ms;
+                    so4[j*PV4 + i] = (o4_t) ((float4) so4[j*PV4 + i]*ms);
                 }
             }
         }
@@ -656,28 +710,17 @@ void kernel_flash_attn_ext_impl(
 
 template<
     typename q_t,     // query types in shared memory
-    typename q4_t,
-    typename q8x8_t,
     typename k_t,     // key types in shared memory
-    typename k4x4_t,
-    typename k8x8_t,
     typename v_t,     // value types in shared memory
-    typename v4x4_t,
-    typename v8x8_t,
     typename qk_t,    // Q*K types
-    typename qk8x8_t,
     typename s_t,     // soft-max types
-    typename s2_t,
-    typename s8x8_t,
     typename o_t,     // attention accumulation types
-    typename o4_t,
-    typename o8x8_t,
     typename kd4x4_t, // key type in device memory
     short nl_k,
-    void (*deq_k)(device const kd4x4_t *, short, thread k4x4_t &),
+    void (*deq_k)(device const kd4x4_t *, short, thread typename value_type_4x4<k_t>::type &),
     typename vd4x4_t, // value type in device memory
     short nl_v,
-    void (*deq_v)(device const vd4x4_t *, short, thread v4x4_t &),
+    void (*deq_v)(device const vd4x4_t *, short, thread typename value_type_4x4<v_t>::type &),
     short DK,         // K head size
     short DV,         // V head size
     short Q  = OP_FLASH_ATTN_EXT_NQPSG, // queries per threadgroup
@@ -692,12 +735,13 @@ kernel void kernel_flash_attn_ext(
         device const char * pad,
         device const char * blk,
         device       char * dst,
+        device const char * rel,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
-#define FWD_TMPL q_t, q4_t, q8x8_t, k_t, k4x4_t, k8x8_t, v_t, v4x4_t, v8x8_t, qk_t, qk8x8_t, s_t, s2_t, s8x8_t, o_t, o4_t, o8x8_t, kd4x4_t, nl_k, deq_k, vd4x4_t, nl_v, deq_v, DK, DV, Q, C
-#define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, shmem_f16, tgpig, tiisg, sgitg
+#define FWD_TMPL q_t, k_t, v_t, qk_t, s_t, o_t, kd4x4_t, nl_k, deq_k, vd4x4_t, nl_v, deq_v, DK, DV, Q, C
+#define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, rel, shmem_f16, tgpig, tiisg, sgitg
     switch (FC_flash_attn_ext_nsg) {
       // note: disabled cases to reduce library load time
       //case 1: kernel_flash_attn_ext_impl<FWD_TMPL, 1>(FWD_ARGS); break;
