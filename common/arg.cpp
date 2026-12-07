@@ -2790,6 +2790,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_LRU_SLOTS"));
     add_opt(common_arg(
+        {"--moe-lru-reserve-mib"}, "N",
+        string_format("free VRAM (MiB) the --moe-lru-slots pools keep: they shrink when less is free and grow back to the maximum above twice that, 0 = fixed size (default: %d)", params.moe_lru_reserve_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_lru_reserve_mib = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_LRU_RESERVE_MIB"));
+    add_opt(common_arg(
         {"--moe-cache-mib"}, "N|auto",
         "with 'auto', the size is chosen from the free VRAM after the fit (the context is reduced to --fit-ctx first if needed)\n"
         "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",

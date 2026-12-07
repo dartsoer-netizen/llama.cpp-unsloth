@@ -355,6 +355,8 @@ extern "C" {
 
         // MoE expert LRU pool slots per pooled layer (0 = disabled)
         int32_t moe_lru_slots;
+        // free device memory (MiB) the pools keep; they shrink below it and grow back above twice it (0 = fixed size)
+        int32_t moe_lru_reserve_mib;
 
         // Called with a progress value between 0.0 and 1.0. Pass NULL to disable.
         // If the provided progress_callback returns true, model loading continues.

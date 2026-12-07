@@ -3930,7 +3930,7 @@ int32_t llama_model::moe_lru_slots() const {
 
 std::unique_ptr<llama_moe_lru> llama_model::create_moe_lru(const std::vector<ggml_backend_t> & gpu_backends) const {
     try {
-        auto lru = std::make_unique<llama_moe_lru>(*this, gpu_backends, params.moe_lru_slots);
+        auto lru = std::make_unique<llama_moe_lru>(*this, gpu_backends, params.moe_lru_slots, (size_t) std::max(0, params.moe_lru_reserve_mib) * 1024 * 1024);
         return lru;
     } catch (const std::exception & e) {
         LLAMA_LOG_WARN("%s, running without pools\n", e.what());
@@ -3949,6 +3949,7 @@ llama_model_params llama_model_default_params() {
         /*.main_gpu                    =*/ 0,
         /*.tensor_split                =*/ nullptr,
         /*.moe_lru_slots               =*/ 0,
+        /*.moe_lru_reserve_mib         =*/ 1024,
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,

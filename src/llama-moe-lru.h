@@ -25,10 +25,17 @@ struct llama_moe_lru {
 
     static bool backend_supports(ggml_backend_dev_t dev);
 
-    llama_moe_lru(const llama_model & model, const std::vector<ggml_backend_t> & gpu_backends, int n_slot);
+    // n_slot is the maximum; with reserve > 0 the pools shrink while the device has less than reserve bytes free
+    llama_moe_lru(const llama_model & model, const std::vector<ggml_backend_t> & gpu_backends, int n_slot, size_t reserve);
+    ~llama_moe_lru();
+
+    // call before each ubatch; returns the slot count to resize to, or -1 for no change
+    int check_resize();
+    // reallocates the pools with n slots (empty LRU state); the caller must synchronize first and rebuild the graph
+    void resize(int n);
 
     // il is the model layer number
-    bool pooled(int il) const { return il >= 0 && il < (int) layer_to_pool.size() && layer_to_pool[il] >= 0; }
+    bool pooled(int il) const { return !disabled && il >= 0 && il < (int) layer_to_pool.size() && layer_to_pool[il] >= 0; }
     int n_pooled() const { return n_layers; }
     // graph layers mapped to a pool; looped models visit the same physical layer (and pool) several times
     int n_mapped() const { int n = 0; for (int p : layer_to_pool) { n += p >= 0; } return n; }
@@ -58,10 +65,23 @@ private:
         ggml_tensor * scale_pool[N_KIND] = {};
         ggml_tensor * scale_one [N_KIND] = {};
         ggml_tensor * scale_orig[N_KIND] = {}; // the model's scale tensor, for its shape
+        int64_t scale_per[N_KIND] = {};        // scale values per expert
     };
 
-    int n_layers = 0, n_slot = 0;
+    bool alloc_pools();
+    void free_pools();
+
+    int n_layers = 0, n_slot = 0, n_slot_max = 0, n_slot_min = 0;
     int64_t n_expert = 0;
+    bool disabled = false;
+
+    ggml_backend_dev_t dev = nullptr; // device whose free memory is checked
+    size_t reserve = 0;
+    size_t slot_bytes = 0;            // VRAM of one slot over all pools
+    int64_t n_check = 0;
+
+    // stats of the pools freed by a resize
+    std::vector<int64_t> acc_ids, acc_fills;
 
     std::vector<int> layer_to_pool;
 

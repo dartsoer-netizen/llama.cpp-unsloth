@@ -2033,6 +2033,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
+    // shrink or grow the LRU pools with the free VRAM; the new pool shapes need a new graph
+    if (lru) {
+        if (const int n = lru->check_resize(); n > 0) {
+            synchronize();
+            lru->resize(n);
+            gf_res_prev_active = nullptr;
+        }
+    }
+
     // the copies of the experts are planned with the seed mode of the MoE cache (see sched_copy_all_experts)
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && moe_cache_seed_graph == moe_cache_seed) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);

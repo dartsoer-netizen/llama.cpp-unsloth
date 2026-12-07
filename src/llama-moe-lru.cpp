@@ -86,7 +86,7 @@ bool llama_moe_lru::backend_supports(ggml_backend_dev_t dev) {
     return ggml_backend_dev_supports_op(dev, dec) && ggml_backend_dev_supports_op(dev, fill);
 }
 
-llama_moe_lru::llama_moe_lru(const llama_model & model, const std::vector<ggml_backend_t> & gpu_backends, int n_slot) {
+llama_moe_lru::llama_moe_lru(const llama_model & model, const std::vector<ggml_backend_t> & gpu_backends, int n_slot, size_t reserve) {
     std::unordered_map<ggml_backend_dev_t, ggml_backend_t> backend_of;
     for (ggml_backend_t b : gpu_backends) {
         ggml_backend_dev_t dev = ggml_backend_get_device(b);
@@ -181,7 +181,6 @@ llama_moe_lru::llama_moe_lru(const llama_model & model, const std::vector<ggml_b
             L.exps[k] = exps[k];
         }
 
-        ggml_context_ptr pctx(ggml_init({ (3 * N_KIND + 2) * ggml_tensor_overhead(), nullptr, true }));
         // alias tensors over the model's scales are kept in their own context: they are not allocated here
         ggml_context_ptr actx(ggml_init({ N_KIND * ggml_tensor_overhead(), nullptr, true }));
         for (int k = 0; k < N_KIND; k++) {
@@ -213,40 +212,20 @@ llama_moe_lru::llama_moe_lru(const llama_model & model, const std::vector<ggml_b
             a->buffer = sc->buffer;
             L.scale_src[k]  = a;
             L.scale_orig[k] = sc;
-            L.scale_pool[k] = ggml_new_tensor_3d(pctx.get(), GGML_TYPE_F32, per, 1, n_slot);
+            L.scale_per[k]  = per;
         }
         alias_ctxs.emplace_back(std::move(actx));
-        for (int k = 0; k < N_KIND; k++) {
-            if (!exps[k]) {
-                continue;
-            }
-            ggml_tensor * t = ggml_new_tensor_3d(pctx.get(), exps[k]->type,
-                                                 exps[k]->ne[0], exps[k]->ne[1], n_slot);
-            L.pool[k] = t;
-        }
-        L.state = ggml_new_tensor_1d(pctx.get(), GGML_TYPE_I32,
-                                     n_expert + 2 * (int64_t) n_slot + 3);
+    }
 
-        ggml_backend_buffer_t b = ggml_backend_alloc_ctx_tensors_from_buft(pctx.get(), L.buft);
-        if (!b) {
-            size_t need = 0;
-            for (int k = 0; k < N_KIND; k++) { if (L.pool[k]) need += ggml_nbytes(L.pool[k]); }
-            LLAMA_LOG_ERROR("llama_moe_lru: pool %d (layer %d) alloc of %.1f MiB on %s failed (max %zu MiB)\n", li, il,
-                            need / 1048576.0, L.buft ? ggml_backend_buft_name(L.buft) : "null",
-                            L.buft ? ggml_backend_buft_get_max_size(L.buft) / 1048576 : 0);
-            throw std::runtime_error("llama_moe_lru: pool alloc failed");
-        }
-        bufs.emplace_back(b);
-        pool_ctxs.emplace_back(std::move(pctx));
+    this->n_slot_max = n_slot;
+    this->n_slot_min = (int) n_used_h;
+    this->reserve    = reserve;
+    this->dev        = ggml_backend_buft_get_device(layers[0].buft);
+    acc_ids.assign(this->n_layers, 0);
+    acc_fills.assign(this->n_layers, 0);
 
-        // owner = -1, slot owner = -1, last_use = 0, tick = 1
-        const int64_t n_state = n_expert + 2 * (int64_t) n_slot + 3;
-        std::vector<int32_t> h(n_state, -1);
-        for (int64_t i = n_expert + n_slot; i < n_expert + 2 * n_slot; i++) h[i] = 0;
-        h[n_expert + 2 * n_slot]     = 1;
-        h[n_expert + 2 * n_slot + 1] = 0;
-        h[n_expert + 2 * n_slot + 2] = 0;
-        ggml_backend_tensor_set(L.state, h.data(), 0, h.size() * 4);
+    if (!alloc_pools()) {
+        throw std::runtime_error("llama_moe_lru: pool alloc failed");
     }
 
     size_t pool_bytes = 0;
@@ -257,6 +236,108 @@ llama_moe_lru::llama_moe_lru(const llama_model & model, const std::vector<ggml_b
                    "max verification batch %d, %.2f GiB\n",
                    this->n_layers, n_mapped(), n_slot, (int) n_expert, (long long) n_used_h, max_batch,
                    pool_bytes / 1073741824.0);
+    if (reserve > 0) {
+        LLAMA_LOG_INFO("llama_moe_lru: pools shrink below %zu MiB free on %s (%.1f MiB per slot)\n",
+                       reserve / 1048576, ggml_backend_dev_name(dev), slot_bytes / 1048576.0);
+    }
+}
+
+llama_moe_lru::~llama_moe_lru() = default;
+
+bool llama_moe_lru::alloc_pools() {
+    slot_bytes = 0;
+    for (int li = 0; li < n_layers; li++) {
+        per_layer & L = layers[li];
+
+        ggml_context_ptr pctx(ggml_init({ (2 * N_KIND + 1) * ggml_tensor_overhead(), nullptr, true }));
+        for (int k = 0; k < N_KIND; k++) {
+            if (L.exps[k]) {
+                L.pool[k] = ggml_new_tensor_3d(pctx.get(), L.exps[k]->type, L.exps[k]->ne[0], L.exps[k]->ne[1], n_slot);
+            }
+            if (L.scale_src[k]) {
+                L.scale_pool[k] = ggml_new_tensor_3d(pctx.get(), GGML_TYPE_F32, L.scale_per[k], 1, n_slot);
+            }
+        }
+        L.state = ggml_new_tensor_1d(pctx.get(), GGML_TYPE_I32, n_expert + 2 * (int64_t) n_slot + 3);
+
+        ggml_backend_buffer_t b = ggml_backend_alloc_ctx_tensors_from_buft(pctx.get(), L.buft);
+        if (!b) {
+            LLAMA_LOG_WARN("llama_moe_lru: pool %d alloc with %d slots on %s failed\n", li, n_slot, ggml_backend_buft_name(L.buft));
+            free_pools();
+            return false;
+        }
+        slot_bytes += ggml_backend_buffer_get_size(b) / n_slot;
+        bufs.emplace_back(b);
+        pool_ctxs.emplace_back(std::move(pctx));
+
+        // owner = -1, slot owner = -1, last_use = 0, tick = 1, stats = 0
+        const int64_t n_state = n_expert + 2 * (int64_t) n_slot + 3;
+        std::vector<int32_t> h(n_state, -1);
+        for (int64_t i = n_expert + n_slot; i < n_expert + 2 * n_slot; i++) h[i] = 0;
+        h[n_expert + 2 * n_slot]     = 1;
+        h[n_expert + 2 * n_slot + 1] = 0;
+        h[n_expert + 2 * n_slot + 2] = 0;
+        ggml_backend_tensor_set(L.state, h.data(), 0, h.size() * 4);
+    }
+    return true;
+}
+
+void llama_moe_lru::free_pools() {
+    // keep the stats of the pools that are freed
+    for (int li = 0; li < n_layers && li < (int) bufs.size(); li++) {
+        int32_t h[2];
+        ggml_backend_tensor_get(layers[li].state, h, (n_expert + 2 * (int64_t) n_slot + 1) * 4, sizeof(h));
+        acc_ids[li]   += h[0];
+        acc_fills[li] += h[1];
+    }
+    for (auto & L : layers) {
+        L.state = nullptr;
+        for (int k = 0; k < N_KIND; k++) {
+            L.pool[k]       = nullptr;
+            L.scale_pool[k] = nullptr;
+        }
+    }
+    bufs.clear();
+    pool_ctxs.clear();
+}
+
+int llama_moe_lru::check_resize() {
+    if (disabled || reserve == 0 || dev == nullptr || slot_bytes == 0 || n_check++ % 16 != 0) {
+        return -1;
+    }
+    size_t free = 0;
+    size_t total = 0;
+    ggml_backend_dev_memory(dev, &free, &total);
+
+    int n = n_slot;
+    if (free < reserve) {
+        // shrink past the reserve, so that the next small growth does not shrink again
+        const size_t deficit = reserve + reserve / 4 - free;
+        n = std::max(n_slot_min, n_slot - (int) ((deficit + slot_bytes - 1) / slot_bytes));
+    } else if (n_slot < n_slot_max && free > 2 * reserve + slot_bytes) {
+        n = std::min(n_slot_max, n_slot + (int) ((free - 2 * reserve) / slot_bytes));
+    }
+    return n != n_slot ? n : -1;
+}
+
+void llama_moe_lru::resize(int n) {
+    const int n_prev = n_slot;
+    free_pools();
+    for (n_slot = n; ; n_slot = std::max(n_slot_min, n_slot / 2)) {
+        if (alloc_pools()) {
+            break;
+        }
+        if (n_slot == n_slot_min) {
+            LLAMA_LOG_WARN("llama_moe_lru: no VRAM for %d slots, running without pools\n", n_slot);
+            disabled = true;
+            return;
+        }
+    }
+    if (n_slot < n_prev) {
+        LLAMA_LOG_WARN("llama_moe_lru: low VRAM, pools shrunk from %d to %d slots\n", n_prev, n_slot);
+    } else {
+        LLAMA_LOG_INFO("llama_moe_lru: pools grown from %d to %d slots\n", n_prev, n_slot);
+    }
 }
 
 
@@ -271,15 +352,19 @@ void llama_moe_lru::log_final_stats() {
     }
 
     for (int li = 0; li < n_layers; li++) {
-        std::vector<int32_t> h(3);
-        const int64_t off = (n_expert + 2 * (int64_t) n_slot) * 4;
-        ggml_backend_tensor_get(layers[li].state, h.data(), off, 3 * 4);
-        total_ids += h[1];
-        total_fills += h[2];
-        if (h[1] > 0) {
+        int64_t ids   = acc_ids[li];
+        int64_t fills = acc_fills[li];
+        if (layers[li].state) {
+            int32_t h[2];
+            ggml_backend_tensor_get(layers[li].state, h, (n_expert + 2 * (int64_t) n_slot + 1) * 4, sizeof(h));
+            ids   += h[0];
+            fills += h[1];
+        }
+        total_ids   += ids;
+        total_fills += fills;
+        if (ids > 0) {
             LLAMA_LOG_INFO("llama_moe_lru: layer %d: ids %lld fills %lld hit %.1f%%\n",
-                           pool_to_layer[li], (long long) h[1], (long long) h[2],
-                           100.0 * (1.0 - (double) h[2] / h[1]));
+                           pool_to_layer[li], (long long) ids, (long long) fills, 100.0 * (1.0 - (double) fills / ids));
         }
     }
     if (total_ids > 0) {
