@@ -1289,6 +1289,11 @@ static void ggml_backend_rpc_synchronize(ggml_backend_t backend) {
     rpc_ctx->dispatcher->synchronize();
 }
 
+// ops whose op params hold process-local pointers (or sizes the kernel trusts), which a client must never supply
+static bool rpc_op_is_local(ggml_op op) {
+    return op == GGML_OP_MOE_CACHE_LOOKUP || op == GGML_OP_LRU_DECIDE || op == GGML_OP_LRU_FILL;
+}
+
 // whether t or any tensor it is computed from is a MoE cache lookup; serialize_graph sends all of them
 static bool rpc_reaches_moe_cache_lookup(const ggml_tensor * t, std::unordered_set<const ggml_tensor *> & seen) {
     std::vector<const ggml_tensor *> stack = { t };
@@ -1298,7 +1303,7 @@ static bool rpc_reaches_moe_cache_lookup(const ggml_tensor * t, std::unordered_s
         if (cur == nullptr || !seen.insert(cur).second) {
             continue;
         }
-        if (cur->op == GGML_OP_MOE_CACHE_LOOKUP) {
+        if (rpc_op_is_local(cur->op)) {
             return true;
         }
         stack.push_back(cur->view_src);
@@ -1985,8 +1990,8 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
     result->buffer = buffer;
 
     // its op params hold process-local pointers, which a client must never supply
-    if (tensor->op == GGML_OP_MOE_CACHE_LOOKUP) {
-        LOG_ERROR("[%s] op %s is not supported over RPC\n", __func__, ggml_op_name(GGML_OP_MOE_CACHE_LOOKUP));
+    if (rpc_op_is_local((ggml_op) tensor->op)) {
+        LOG_ERROR("[%s] op %s is not supported over RPC\n", __func__, ggml_op_name((ggml_op) tensor->op));
         return nullptr;
     }
     result->op = (ggml_op) tensor->op;
@@ -3020,12 +3025,12 @@ static void ggml_backend_rpc_device_graph_preprocess(ggml_backend_dev_t dev, con
 // a MoE cache lookup holds process-local pointers in its op params: neither it nor its consumers (the slots are a
 // view of it, read by MUL_MAT_ID) run on the server
 static bool ggml_backend_rpc_device_supports_op_local(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
-    if (op->op == GGML_OP_MOE_CACHE_LOOKUP) {
+    if (rpc_op_is_local(op->op)) {
         return false;
     }
     for (int j = 0; j < GGML_MAX_SRC; j++) {
         for (const ggml_tensor * s = op->src[j]; s != nullptr; s = s->view_src) {
-            if (s->op == GGML_OP_MOE_CACHE_LOOKUP) {
+            if (rpc_op_is_local(s->op)) {
                 return false;
             }
         }

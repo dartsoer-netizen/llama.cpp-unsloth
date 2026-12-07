@@ -100,6 +100,7 @@ struct llama_cross {
 };
 
 struct llm_graph_params;
+struct llama_moe_lru;
 
 //
 // llm_graph_input
@@ -938,6 +939,7 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
+    llama_moe_lru * lru = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1221,6 +1223,10 @@ struct llm_graph_context {
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     const llm_graph_cb & cb_func;
+
+    llama_moe_lru * lru = nullptr;
+    // weight scales of the LRU pool views built in this graph, keyed by the pool view
+    mutable std::unordered_map<const ggml_tensor *, ggml_tensor *> lru_scales;
 
     llm_graph_result * res;
 

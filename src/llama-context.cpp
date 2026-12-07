@@ -679,6 +679,26 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+        if (model.moe_lru_slots() > 0) {
+            if (moe_cache) {
+                throw std::runtime_error("llama_moe_lru: --moe-lru-slots and --moe-cache-mib are mutually exclusive");
+            }
+            if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+                LLAMA_LOG_WARN("llama_moe_lru: -sm tensor is not supported, running without pools\n");
+            } else if (cparams.ctx_other != nullptr || params.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+                // contexts that share the target model (MTP, draft) do not get their own pools
+            } else {
+                std::vector<ggml_backend_t> lru_backends;
+                for (const auto & b : backends) {
+                    ggml_backend_dev_t d = ggml_backend_get_device(b.get());
+                    if (d && llama_moe_lru::backend_supports(d)) {
+                        lru_backends.push_back(b.get());
+                    }
+                }
+                lru = model.create_moe_lru(lru_backends);
+            }
+        }
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -702,6 +722,10 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    if (lru) {
+        lru->log_final_stats();
+    }
 
     sched_slots_free();
 
@@ -3191,6 +3215,9 @@ uint32_t llama_context::graph_max_nodes() const {
         res *= 4;
     }
 
+    if (lru) {
+        res += lru->n_mapped() * llama_moe_lru::NODES_PER_LAYER;
+    }
     return res;
 }
 
@@ -3357,6 +3384,7 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
+        /*.lru         =*/ lru.get(),
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),

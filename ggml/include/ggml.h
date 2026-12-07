@@ -454,6 +454,9 @@ extern "C" {
 
         GGML_OP_MOE_CACHE_LOOKUP,
 
+        GGML_OP_LRU_DECIDE,
+        GGML_OP_LRU_FILL,
+
         GGML_OP_COUNT,
     };
 
@@ -2506,6 +2509,31 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b,
             struct ggml_tensor  * state);
+
+    // LRU expert cache for host-resident MoE experts, for small batches (decode, speculative verification)
+    // state: i32, updated in place, survives across graph runs:
+    //   [0, n_expert)                  owner: expert -> slot, -1 if none
+    //   [n_expert, +n_slot)            slot -> expert, -1 if free
+    //   [n_expert + n_slot, +n_slot)   tick of the last use per slot
+    //   [n_expert + 2*n_slot]          tick, +1 per decide
+    //   [n_expert + 2*n_slot + 1, +2]  cumulative ids, cumulative fills (stats)
+    // ggml_lru_decide: maps the ids to slots and evicts the least recently used slot for each miss
+    // the caller must keep n_tokens * n_used <= n_slot
+    // ids: i32 [n_used, n_tokens], result: i32 [n_used*n_tokens slot ids | 2*n_slot fill list (expert, slot) | fill count]
+    GGML_API struct ggml_tensor * ggml_lru_decide(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * state,
+            int32_t               n_expert,
+            int32_t               n_slot);
+
+    // ggml_lru_fill: copies the entries in the fill list from src[expert] to pool[slot], returns a view of pool
+    // src must be readable by the device (pinned host or device memory); it is passed in the op params, not as a graph source
+    GGML_API struct ggml_tensor * ggml_lru_fill(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * fill_list,
+            struct ggml_tensor  * src,
+            struct ggml_tensor  * pool);
 
     /* Solves a specific equation of the form Ax=B, where A is a triangular matrix
     *  without zeroes on the diagonal (i.e. invertible).

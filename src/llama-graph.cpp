@@ -6,6 +6,7 @@
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
+#include "llama-moe-lru.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -1961,6 +1962,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     w_scales         (params.w_scales),
     samplers         (params.samplers),
     cb_func          (params.cb),
+    lru              (params.lru),
     res              (params.res),
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
@@ -2044,6 +2046,11 @@ ggml_tensor * llm_graph_context::build_rope_indexer(ggml_tensor * cur, ggml_tens
 }
 
 ggml_tensor * llm_graph_context::get_weight_scale(const ggml_tensor * w) const {
+    if (!lru_scales.empty()) {
+        if (auto it = lru_scales.find(w); it != lru_scales.end()) {
+            return it->second;
+        }
+    }
     ggml_tensor * s = w_scales ? w_scales->get(w) : nullptr;
     // weights shared from the target model
     if (s == nullptr && cparams.ctx_other) {
@@ -2756,12 +2763,70 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
 
+    // GPU-resident expert LRU (--moe-lru-slots): small batches read the experts from a per-layer device pool,
+    // filled from pinned host memory by graph ops, so the router ids never go back to the host
+    // the expert matmuls then use the pool slots as ids; selected_experts keeps the expert ids for the biases and norms
+    ggml_tensor * lru_ids = nullptr;
+    if (lru != nullptr && lru->pooled(il) && n_tokens > 0 && (int64_t) n_tokens * n_expert_used <= lru->n_slots() &&
+        !cparams.moe_random_routing && loras->empty() &&
+        up_exps_b == nullptr && gate_exps_b == nullptr && down_exps_b == nullptr && gate_up_exps_b == nullptr) {
+        ggml_tensor ** wk[llama_moe_lru::N_KIND] = {};
+        wk[llama_moe_lru::KIND_GATE]    = &gate_exps;
+        wk[llama_moe_lru::KIND_UP]      = &up_exps;
+        wk[llama_moe_lru::KIND_DOWN]    = &down_exps;
+        wk[llama_moe_lru::KIND_GATE_UP] = &gate_up_exps;
+
+        // the pool must hold exactly the weights this layer reads, and nothing may be keyed on the weight tensor
+        // (scales, Hadamard rotation, precision policy), since the matmuls read the pool instead
+        bool ok = true;
+        for (int k = 0; k < llama_moe_lru::N_KIND && ok; k++) {
+            ggml_tensor * w = *wk[k];
+            const ggml_tensor * e = lru->exps_get(il, k);
+            // looped layers may read the pooled weights through their own view tensors: compare the data
+            ok = (w == nullptr) == (e == nullptr) &&
+                 (w == nullptr || (w->data == e->data && w->type == e->type && ggml_are_same_shape(w, e) && ggml_is_contiguous(w)));
+            if (ok && w != nullptr) {
+                // a weight scale follows its expert into the pool (see llama_moe_lru::scale_pool_get)
+                const bool has_scale = lru->scale_src_get(il, k) != nullptr || lru->scale_one_get(il, k) != nullptr;
+                ok = (get_weight_scale(w) != nullptr) == has_scale && get_input_scale(w) == nullptr &&
+                     (hdmd == nullptr || hdmd->rot.find(w) == hdmd->rot.end()) &&
+                     prec_policy.prec_acc.find(w) == prec_policy.prec_acc.end() &&
+                     prec_policy.prec_src1.find(w) == prec_policy.prec_src1.end();
+            }
+        }
+
+        if (ok) {
+            ggml_tensor * out = ggml_lru_decide(ctx0, selected_experts, lru->state_get(il),
+                                                (int32_t) hparams.n_expert, (int32_t) lru->n_slots());
+            lru_ids = ggml_view_2d(ctx0, out, n_expert_used, n_tokens, n_expert_used * sizeof(int32_t), 0);
+            ggml_build_forward_expand(gf, lru_ids);
+            ggml_tensor * flist = ggml_view_1d(ctx0, out, 2 * lru->n_slots() + 1,
+                                               (int64_t) n_expert_used * n_tokens * sizeof(int32_t));
+            for (int k = 0; k < llama_moe_lru::N_KIND; k++) {
+                if (*wk[k] == nullptr) {
+                    continue;
+                }
+                ggml_tensor * pool = ggml_lru_fill(ctx0, flist, lru->exps_get(il, k), lru->pool_get(il, k));
+                ggml_format_name(pool, "%s (lru pool)", (*wk[k])->name);
+                ggml_build_forward_expand(gf, pool);
+                if (ggml_tensor * ss = lru->scale_src_get(il, k)) {
+                    ggml_tensor * sp = ggml_lru_fill(ctx0, flist, ss, lru->scale_pool_get(il, k));
+                    ggml_build_forward_expand(gf, sp);
+                    lru_scales[pool] = lru->scale_view(ctx0, sp, il, k);
+                } else if (ggml_tensor * s1 = lru->scale_one_get(il, k)) {
+                    lru_scales[pool] = s1;
+                }
+                *wk[k] = pool;
+            }
+        }
+    }
+
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_layer cache_layer = { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn };
     if (moe_cache != nullptr) {
         selected_experts = moe_cache->build_seed_ids(*this, cache_layer, selected_experts);
     }
-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+    const llama_moe_cache_lookup cache = moe_cache == nullptr || lru_ids != nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, cache_layer, selected_experts);
     if (cache.slots != nullptr && cache.cpu_ids == nullptr) {
         // biases are read from their device copies, so the layer does not go back to the host
@@ -2933,7 +2998,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     };
 
     ggml_tensor * experts = cache.slots == nullptr ?
-        build_experts(cur, selected_experts, nullptr, true) :
+        build_experts(cur, lru_ids != nullptr ? lru_ids : selected_experts, nullptr, true) :
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);

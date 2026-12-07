@@ -159,7 +159,7 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
 
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     // the MoE cache lookup reads and writes per-device slot state through raw pointers, it has no split state
-    if (op->op == GGML_OP_MOE_CACHE_LOOKUP) {
+    if (op->op == GGML_OP_MOE_CACHE_LOOKUP || op->op == GGML_OP_LRU_DECIDE || op->op == GGML_OP_LRU_FILL) {
         return false;
     }
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;

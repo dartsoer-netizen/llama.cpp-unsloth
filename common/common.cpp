@@ -2026,9 +2026,17 @@ static struct llama_model_params common_model_params_to_llama_impl(common_params
     }
 
     mparams.n_gpu_layers    = params.n_gpu_layers;
+    mparams.moe_lru_slots   = params.moe_lru_slots;
     mparams.main_gpu        = params.main_gpu;
     mparams.split_mode      = params.split_mode;
     mparams.load_mode       = params.load_mode;
+    if (mparams.moe_lru_slots > 0 && mparams.load_mode == LLAMA_LOAD_MODE_AUTO) {
+        // the LRU pools are filled from pinned host experts, and mmap'ed files cannot be pinned
+        mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+    }
+    if (mparams.moe_lru_slots > 0 && params.fit_params) {
+        LOG_WRN("%s: --fit does not count the --moe-lru-slots pools, use -fit off and size the context yourself\n", __func__);
+    }
     // without a deferred fit decide from the overrides as they are now: a caller that never runs common_fit_params() has no fitted placement, so --fit alone is no proof of host experts
     if (!fit_deferred) {
         const bool experts_on_host = common_experts_on_offloaded_host(params, params.tensor_buft_overrides.empty() ? nullptr : params.tensor_buft_overrides.data(), params.n_gpu_layers);

@@ -39,7 +39,7 @@ static bool ggml_backend_remoting_device_supports_op(ggml_backend_dev_t dev, con
         return false;
     }
     // its op params hold process-local pointers, which cannot cross the remoting boundary (as in ggml-rpc)
-    if (op->op == GGML_OP_MOE_CACHE_LOOKUP) {
+    if (op->op == GGML_OP_MOE_CACHE_LOOKUP || op->op == GGML_OP_LRU_DECIDE || op->op == GGML_OP_LRU_FILL) {
         return false;
     }
 #if USE_ALWAYS_TRUE_SUPPORTS_OP == 1
