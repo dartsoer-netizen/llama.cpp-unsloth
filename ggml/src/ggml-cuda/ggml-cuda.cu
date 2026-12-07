@@ -629,10 +629,26 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             b.size = 0;
             return ptr;
         }
+        // free the cached buffers this request has outgrown: a buffer that grows with the context
+        // (e.g. the f16 copy of a quantized KV cache) would otherwise leave every smaller size behind
+        ggml_cuda_set_device(device);
+        bool freed = false;
+        for (int i = 0; i < MAX_BUFFERS; ++i) {
+            ggml_cuda_buffer & b = buffer_pool[i];
+            if (b.ptr != nullptr && b.size < size) {
+                CUDA_CHECK(cudaFree(b.ptr));
+                pool_size -= b.size;
+                b.ptr  = nullptr;
+                b.size = 0;
+                freed  = true;
+            }
+        }
+        if (freed) {
+            invalidate_cuda_graphs();
+        }
         void * ptr;
         size_t look_ahead_size = (size_t) (1.05 * size);
         look_ahead_size = 256 * ((look_ahead_size + 255)/256);
-        ggml_cuda_set_device(device);
         cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
         if (err == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();
